@@ -1,0 +1,6 @@
+node_modules
+dist
+.next
+.env
+apps/server/src/lib/db/*.sqlite
+apps/server/src/lib/db/store.json
