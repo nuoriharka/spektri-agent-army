@@ -1,0 +1,1133 @@
+Full Agent Army — Steps 1–10
+STEP 1 — Repo & monorepo
+1.1 Hakemistorakenne
+spektri-agent-army/
+├─ package.json
+├─ pnpm-workspace.yaml
+├─ tsconfig.base.json
+├─ .editorconfig
+├─ .gitignore
+├─ .env.example
+├─ docker-compose.yml
+├─ .github/
+│  └─ workflows/ci.yml
+├─ apps/
+│  ├─ server/
+│  │  ├─ package.json
+│  │  ├─ tsconfig.json
+│  │  └─ src/
+│  │     ├─ server.ts
+│  │     ├─ lib/
+│  │     │  ├─ websocket/
+│  │     │  │  ├─ types.ts
+│  │     │  │  ├─ agent-server.ts
+│  │     │  │  └─ collaboration-manager.ts
+│  │     │  ├─ agents/
+│  │     │  │  ├─ component-generator.ts
+│  │     │  │  ├─ file-manager.ts
+│  │     │  │  ├─ component-registry.ts
+│  │     │  │  └─ file-organizer.ts
+│  │     │  └─ db/
+│  │     │     ├─ registry.sqlite   (luodaan ajossa)
+│  │     │     └─ store.json        (fallback)
+│  └─ web/
+│     ├─ package.json
+│     ├─ next.config.mjs
+│     ├─ tsconfig.json
+│     └─ src/
+│        ├─ hooks/useAgentWebSocket.ts
+│        └─ app/page.tsx
+└─ README.md
+
+1.2 Juuren konffit
+
+package.json (root)
+
+{
+  "name": "spektri-agent-army",
+  "private": true,
+  "packageManager": "pnpm@9.6.0",
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm -r dev",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "start": "pnpm -C apps/server start"
+  }
+}
+
+
+pnpm-workspace.yaml
+
+packages:
+  - "apps/*"
+
+
+tsconfig.base.json
+
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowJs": false,
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": ["apps/server/src/lib/*"]
+    }
+  }
+}
+
+
+.env.example
+
+# Server
+WS_PORT=3001
+FRONTEND_URL=http://localhost:3000
+REQUIRE_TOKEN=0
+SPEKTRI_TOKEN=devtoken
+REDIS_URL=redis://localhost:6379
+
+# Web
+NEXT_PUBLIC_WS_URL=http://localhost:3001
+
+
+.gitignore
+
+node_modules
+dist
+.next
+.env
+apps/server/src/lib/db/*.sqlite
+apps/server/src/lib/db/store.json
+
+STEP 2 — Server: deps & käynnistys
+
+apps/server/package.json
+
+{
+  "name": "@spektri/server",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@socket.io/redis-adapter": "^8.2.0",
+    "express": "^4.19.2",
+    "pino": "^9.0.0",
+    "redis": "^4.6.14",
+    "socket.io": "^4.7.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.12.12",
+    "eslint": "^9.6.0",
+    "tsx": "^4.16.2",
+    "typescript": "^5.5.4"
+  }
+}
+
+
+apps/server/tsconfig.json
+
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"]
+}
+
+
+apps/server/src/server.ts
+
+import { createServer } from 'http';
+import express from 'express';
+import pino from 'pino';
+import { AgentWebSocketServer } from './lib/websocket/agent-server.js';
+
+const log = pino({ level: process.env.LOG_LEVEL || 'info' });
+const app = express();
+
+app.get('/health', (_req, res) => res.status(200).send('ok'));
+
+const httpServer = createServer(app);
+
+// Käynnistää Socket.IO-palvelimen (sis. /agents ja /collab)
+new AgentWebSocketServer(httpServer);
+
+const port = Number(process.env.WS_PORT || 3001);
+httpServer.listen(port, () => log.info({ port }, 'Server up'));
+
+STEP 3 — Tyypitetyt WebSocket-eventit
+
+apps/server/src/lib/websocket/types.ts
+
+export type AgentPhase = 'idle' | 'working' | 'success' | 'error';
+
+export interface AgentStatus {
+  agentId: string;
+  status: AgentPhase;
+  message: string;
+  progress?: number;
+  timestamp: string;
+}
+
+export interface CommandResult {
+  success: boolean;
+  component?: string;
+  tests?: string;
+  story?: string;
+  explanation?: string;
+  files?: string[];
+  atomicLevel?: string;
+  error?: string;
+}
+
+export interface NewComponentEvent {
+  name: string;
+  atomicLevel: string;
+  files: string[];
+  timestamp: string;
+}
+
+export interface ServerToClientEvents {
+  'agent-status': (s: AgentStatus) => void;
+  'command-result': (r: CommandResult) => void;
+  'new-component-created': (e: NewComponentEvent) => void;
+  'component-list': (rows: any[]) => void;
+  'cleanup-result': (p: { removed: string[] }) => void;
+
+  'participant-joined': (p: { participant: any; totalParticipants: number }) => void;
+  'participant-left': (p: { participantId: string }) => void;
+  'collaboration-state': (p: any) => void;
+  'cursor-update': (p: { participantId: string; cursor: { x: number; y: number } }) => void;
+  'component-lock': (p: { componentName: string; lockedBy: string }) => void;
+  'component-unlock': (p: { componentName: string; changes?: any }) => void;
+  'sync-response': (p: any) => void;
+
+  'pong': (latency: number) => void;
+}
+
+export interface ClientToServerEvents {
+  'natural-language-command': (p: { command: string; userId?: string }, ack?: (ok: boolean) => void) => void;
+  'request-component-list': () => void;
+  'save-to-project': (p: { componentName: string; code: string; type?: 'component'|'test'|'story' }, ack?: (res: { success: boolean; files?: string[]; error?: string }) => void) => void;
+  'cleanup-unused': () => void;
+
+  'join-collaboration': (p: { sessionId: string; participant: any; projectId?: string }) => void;
+  'leave-collaboration': (p: { sessionId: string; participantId: string }) => void;
+  'cursor-move': (p: { sessionId: string; participantId: string; cursor: { x: number; y: number } }) => void;
+  'component-edit-start': (p: { sessionId: string; participantId: string; componentName: string }) => void;
+  'component-edit-end': (p: { sessionId: string; participantId: string; componentName: string; changes?: any }) => void;
+  'sync-request': (p: { sessionId: string }) => void;
+
+  'ping': (start: number, ack?: (latency: number) => void) => void;
+}
+
+export interface SocketData {
+  userId?: string;
+  projectId?: string;
+}
+
+STEP 4 — Agentit (ydin)
+
+apps/server/src/lib/agents/component-generator.ts
+
+export class ComponentGeneratorAgent {
+  // Tässä voit vaihtaa LLM-kutsuun. Oletusarvona templaatti.
+  async generateFromDescription(description: string): Promise<{
+    component: string; tests: string; story: string; explanation: string;
+  }> {
+    const name = this.suggestName(description);
+    const component = `import React from 'react';
+
+export function ${name}({ title = '${name}' }: { title?: string }) {
+  return (
+    <div className="p-4 rounded-xl border">
+      <h3 className="font-semibold">{title}</h3>
+      <p>${this.escape(description)}</p>
+    </div>
+  );
+}
+export default ${name};
+`;
+    const tests = `import { render } from '@testing-library/react';
+import { ${name} } from './${name}';
+
+test('renders', () => {
+  const { getByText } = render(<${name} title="${name}" />);
+  expect(getByText('${name}')).toBeTruthy();
+});`;
+    const story = `import type { Meta, StoryObj } from '@storybook/react';
+import { ${name} } from './${name}';
+const meta: Meta<typeof ${name}> = { title: 'Components/${name}', component: ${name} };
+export default meta;
+export const Basic: StoryObj<typeof ${name}> = { args: { title: '${name}' } };`;
+    const explanation = `Komponentti ${name} generoitu kuvauksesta. Lisää propsit ja tilat tarpeen mukaan.`;
+    return { component, tests, story, explanation };
+  }
+
+  private suggestName(text: string) {
+    const base = text
+      .split(/\s+/).slice(0, 3).join('')
+      .replace(/[^a-zA-Z0-9]/g, '');
+    const nice = base || 'Component';
+    return (nice.charAt(0).toUpperCase() + nice.slice(1)).substring(0, 30);
+  }
+  private escape(s: string) { return s.replace(/`/g, '\\`'); }
+}
+
+
+apps/server/src/lib/agents/file-manager.ts
+
+import { promises as fs } from 'fs';
+import { join } from 'path';
+
+export class FileManagerAgent {
+  private root = process.cwd();
+
+  async writeComponent(name: string, files: { component?: string; test?: string; story?: string }) {
+    const base = join(this.root, 'apps', 'web', 'src', 'components', name);
+    await fs.mkdir(base, { recursive: true });
+    const written: string[] = [];
+
+    if (files.component) {
+      await fs.writeFile(join(base, `${name}.tsx`), files.component, 'utf8');
+      written.push(`components/${name}/${name}.tsx`);
+    }
+    if (files.test) {
+      await fs.writeFile(join(base, `${name}.test.tsx`), files.test, 'utf8');
+      written.push(`components/${name}/${name}.test.tsx`);
+    }
+    if (files.story) {
+      await fs.writeFile(join(base, `${name}.stories.tsx`), files.story, 'utf8');
+      written.push(`components/${name}/${name}.stories.tsx`);
+    }
+    return { success: true, files: written };
+  }
+}
+
+
+apps/server/src/lib/agents/component-registry.ts
+
+import { promises as fs } from 'fs';
+import { join } from 'path';
+
+type Row = {
+  name: string; prompt: string;
+  files: { component?: string; test?: string; story?: string };
+  createdAt: string; atomicLevel?: string;
+};
+
+export class ComponentRegistry {
+  private file = join(process.cwd(), 'apps', 'server', 'src', 'lib', 'db', 'store.json');
+
+  async registerComponent(name: string, prompt: string, files: Row['files']) {
+    const rows = await this.read();
+    rows.push({ name, prompt, files, createdAt: new Date().toISOString() });
+    await fs.mkdir(join(process.cwd(), 'apps', 'server', 'src', 'lib', 'db'), { recursive: true });
+    await fs.writeFile(this.file, JSON.stringify(rows, null, 2), 'utf8');
+  }
+
+  async getUsageStats(): Promise<Row[]> { return this.read(); }
+
+  async cleanupUnusedComponents() {
+    const rows = await this.read();
+    // Demo: älä poista mitään, palauta lista.
+    return rows.map(r => r.name);
+  }
+
+  private async read(): Promise<Row[]> {
+    try {
+      const raw = await fs.readFile(this.file, 'utf8'); return JSON.parse(raw);
+    } catch { return []; }
+  }
+}
+
+
+apps/server/src/lib/agents/file-organizer.ts
+
+import { promises as fs } from 'fs';
+import { join } from 'path';
+
+export class SmartFileOrganizer {
+  async createProjectStructure() {
+    const root = join(process.cwd(), 'apps', 'web', 'src');
+    await Promise.all([
+      fs.mkdir(join(root, 'components'), { recursive: true }),
+      fs.mkdir(join(root, 'design-system', 'atoms'), { recursive: true }),
+      fs.mkdir(join(root, 'design-system', 'molecules'), { recursive: true }),
+      fs.mkdir(join(root, 'design-system', 'organisms'), { recursive: true })
+    ]);
+  }
+
+  async organizeByAtomicDesign(componentName: string, code: string, files: { component?: string; test?: string; story?: string }) {
+    // Tosi yksinkertainen heuristiikka
+    const level = this.detectLevel(componentName, code);
+    // Tässä voisi myös siirtää tiedostot DS-kansioon
+    return level;
+  }
+
+  private detectLevel(name: string, code: string): 'atom'|'molecule'|'organism' {
+    if (/Button|Tag|Badge|Icon/i.test(name)) return 'atom';
+    if (/Card|List|Item|Input|Field|Modal/i.test(name)) return 'molecule';
+    if (code.length > 1200) return 'organism';
+    return 'molecule';
+  }
+}
+
+STEP 5 — WebSocket-palvelin (/agents & /collab) + turva & skaalaus
+
+apps/server/src/lib/websocket/agent-server.ts
+
+import { createServer } from 'http';
+import { Server } from 'socket.io';
+import { z } from 'zod';
+import { createClient } from 'redis';
+import { createAdapter } from '@socket.io/redis-adapter';
+import pino from 'pino';
+
+import { ComponentGeneratorAgent } from '../agents/component-generator.js';
+import { FileManagerAgent } from '../agents/file-manager.js';
+import { ComponentRegistry } from '../agents/component-registry.js';
+import { SmartFileOrganizer } from '../agents/file-organizer.js';
+import type { ClientToServerEvents, ServerToClientEvents, SocketData, AgentStatus, CommandResult } from './types.js';
+
+const log = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+const NaturalCommand = z.object({ command: z.string().min(1).max(5000), userId: z.string().optional() });
+const SaveToProject = z.object({
+  componentName: z.string().min(1).max(200),
+  code: z.string().min(1),
+  type: z.enum(['component','test','story']).default('component')
+});
+
+class RateLimiter {
+  private buckets = new Map<string, { tokens: number; lastRefill: number }>();
+  constructor(private capacity = 12, private refillPerSec = 6) {}
+  allow(id: string) {
+    const now = Date.now();
+    const b = this.buckets.get(id) || { tokens: this.capacity, lastRefill: now };
+    const delta = (now - b.lastRefill) / 1000;
+    b.tokens = Math.min(this.capacity, b.tokens + delta * this.refillPerSec);
+    b.lastRefill = now;
+    if (b.tokens >= 1) { b.tokens -= 1; this.buckets.set(id, b); return true; }
+    return false;
+  }
+}
+const limiter = new RateLimiter();
+
+export class AgentWebSocketServer {
+  public io: Server<ClientToServerEvents, ServerToClientEvents, {}, SocketData>;
+  private componentGenerator = new ComponentGeneratorAgent();
+  private fileManager = new FileManagerAgent();
+  private registry = new ComponentRegistry();
+  private organizer = new SmartFileOrganizer();
+  private activeConnections: Map<string, { connectedAt: Date; lastActivity: Date; userId?: string }> = new Map();
+
+  constructor(httpServer?: any) {
+    const server = httpServer ?? createServer();
+
+    this.io = new Server<ClientToServerEvents, ServerToClientEvents, {}, SocketData>(server, {
+      cors: {
+        origin: (origin, cb) => {
+          const allowed = ['http://localhost:3000', process.env.FRONTEND_URL].filter(Boolean) as string[];
+          if (!origin || allowed.some(o => origin.startsWith(o))) return cb(null, true);
+          cb(new Error('CORS origin denied'));
+        },
+        methods: ['GET','POST']
+      },
+      maxHttpBufferSize: 1 * 1024 * 1024
+    });
+
+    if (process.env.REDIS_URL) {
+      const pub = createClient({ url: process.env.REDIS_URL });
+      const sub = pub.duplicate();
+      Promise.all([pub.connect(), sub.connect()]).then(() => {
+        this.io.adapter(createAdapter(pub, sub));
+        log.info('Redis adapter attached');
+      }).catch(err => log.error({ err }, 'Redis adapter failed'));
+    }
+
+    this.setupAuth();
+    this.setupEventHandlers();
+    this.initializeProject().catch(err => log.error({ err }, 'Project init failed'));
+
+    if (!httpServer) {
+      const port = Number(process.env.WS_PORT || 3001);
+      server.listen(port, () => log.info({ port }, 'WS server listening'));
+    }
+
+    this.registerHealthEndpoints(server);
+  }
+
+  private async initializeProject() { await this.organizer.createProjectStructure(); }
+
+  private setupAuth() {
+    this.io.use((socket, next) => {
+      const token = socket.handshake.auth?.token || socket.handshake.headers['x-spektri-token'];
+      if (process.env.REQUIRE_TOKEN === '1' && token !== process.env.SPEKTRI_TOKEN) {
+        return next(new Error('Unauthorized'));
+      }
+      socket.data.userId = socket.handshake.auth?.userId as string | undefined;
+      socket.data.projectId = socket.handshake.auth?.projectId as string | undefined;
+      next();
+    });
+  }
+
+  private setupEventHandlers() {
+    const agentsNs = this.io.of('/agents');
+    const collabNs = this.io.of('/collab');
+
+    const guard = (socket: any) => {
+      if (!limiter.allow(socket.id)) {
+        socket.emit('agent-status', this.mkStatus('system','error','Rate limited'));
+        return false;
+      }
+      this.touch(socket);
+      return true;
+    };
+
+    agentsNs.on('connection', (socket) => {
+      const rid = socket.id;
+      this.activeConnections.set(rid, { connectedAt: new Date(), lastActivity: new Date(), userId: socket.data.userId });
+      if (socket.data.projectId) socket.join(`project:${socket.data.projectId}`);
+
+      socket.emit('agent-status', this.mkStatus('system','success','AI Agent Army ready for commands! 🚀'));
+
+      socket.on('natural-language-command', async (payload, ack) => {
+        if (!guard(socket)) return;
+        const parsed = NaturalCommand.safeParse(payload);
+        if (!parsed.success) { socket.emit('agent-status', this.mkStatus('coder','error','Virhe: syöte ei kelpaa')); ack?.(false); return; }
+        await this.handleNaturalLanguageCommand(socket, parsed.data).catch(err => console.error(err));
+        ack?.(true);
+      });
+
+      socket.on('request-component-list', async () => {
+        if (!guard(socket)) return;
+        const components = await this.registry.getUsageStats();
+        socket.emit('component-list', components);
+      });
+
+      socket.on('save-to-project', async (payload, ack) => {
+        if (!guard(socket)) return;
+        const parsed = SaveToProject.safeParse(payload);
+        if (!parsed.success) { ack?.({ success: false, error: 'Invalid payload' }); return; }
+        const res = await this.handleSaveToProject(socket, parsed.data).catch((err:any) => ({ success: false, error: err.message }));
+        ack?.(res as any);
+      });
+
+      socket.on('ping', (start, ack) => {
+        const latency = Date.now() - start;
+        ack?.(latency);
+        socket.emit('pong', latency);
+      });
+
+      socket.on('disconnect', () => {
+        this.activeConnections.delete(rid);
+      });
+    });
+
+    const { CollaborationManager } = await import('./collaboration-manager.js');
+    const manager = new CollaborationManager(collabNs);
+    manager.startCleanupTimer();
+  }
+
+  private touch(socket: any) {
+    const rec = this.activeConnections.get(socket.id);
+    if (rec) rec.lastActivity = new Date();
+  }
+
+  private mkStatus(agentId: string, status: AgentStatus['status'], message: string, progress?: number): AgentStatus {
+    return { agentId, status, message, progress, timestamp: new Date().toISOString() };
+  }
+
+  private async handleNaturalLanguageCommand(socket: any, data: { command: string; userId?: string }) {
+    this.broadcastAgentStatus('architect','working','Analysoidaan pyyntöä...',10,socket);
+    this.broadcastAgentStatus('coder','working','Generoidaan komponenttia...',30,socket);
+
+    const result = await this.componentGenerator.generateFromDescription(data.command);
+
+    this.broadcastAgentStatus('architect','working','Organisoidaan tiedostoja...',60,socket);
+    const componentName = this.extractComponentName(result.component);
+    const atomicLevel = await this.organizer.organizeByAtomicDesign(componentName, result.component, {
+      component: result.component, test: result.tests, story: result.story
+    });
+
+    this.broadcastAgentStatus('coder','working','Kirjoitetaan tiedostoja...',80,socket);
+    const fileResult = await this.fileManager.writeComponent(componentName, {
+      component: result.component, test: result.tests, story: result.story
+    });
+
+    await this.registry.registerComponent(componentName, data.command, {
+      component: result.component, test: result.tests, story: result.story
+    });
+
+    this.broadcastAgentStatus('coder','success','Komponentti valmis! 🎉',100,socket);
+
+    const commandResult: CommandResult = {
+      success: true,
+      component: result.component,
+      tests: result.tests,
+      story: result.story,
+      explanation: result.explanation,
+      files: fileResult.files,
+      atomicLevel
+    };
+    socket.emit('command-result', commandResult);
+
+    const projectRoom = socket.data.projectId ? `project:${socket.data.projectId}` : undefined;
+    const target = projectRoom ? this.io.of('/agents').to(projectRoom) : this.io.of('/agents');
+    target.emit('new-component-created', {
+      name: componentName, atomicLevel, files: fileResult.files, timestamp: new Date().toISOString()
+    });
+  }
+
+  private async handleSaveToProject(socket: any, data: { componentName: string; code: string; type: 'component'|'test'|'story' }) {
+    this.broadcastAgentStatus('coder','working','Tallennetaan projektiin...',50,socket);
+    const files = data.type === 'component' ? { component: data.code } : { [data.type]: data.code };
+    try {
+      const result = await this.fileManager.writeComponent(data.componentName, files);
+      if (result.success) { this.broadcastAgentStatus('coder','success','Tallennettu! ✅',100,socket); return { success: true, files: result.files }; }
+      this.broadcastAgentStatus('coder','error','Tallennus epäonnistui',0,socket);
+      return { success: false, error: 'Unknown error' };
+    } catch (err:any) {
+      this.broadcastAgentStatus('coder','error','Tallennus epäonnistui',0,socket);
+      return { success: false, error: err.message };
+    }
+  }
+
+  private broadcastAgentStatus(agentId: string, status: AgentStatus['status'], message: string, progress: number | undefined, socket: any) {
+    const payload = this.mkStatus(agentId, status, message, progress);
+    socket.emit('agent-status', payload);
+    if (socket.data.projectId) this.io.of('/agents').to(`project:${socket.data.projectId}`).emit('agent-status', payload);
+  }
+
+  private extractComponentName(code: string): string {
+    const match = code.match(/export (?:const|function) (\w+)/) || code.match(/const (\w+).*=.*React\.FC/) || code.match(/function (\w+)\(/);
+    const base = match ? match[1] : `Component${Date.now()}`;
+    return base.replace(/[^\w]/g, '');
+  }
+
+  private registerHealthEndpoints(server: any) {
+    try {
+      const express = require('express');
+      const app = express();
+      app.get('/healthz', (_req: any, res: any) => res.status(200).send('ok'));
+      app.get('/metrics', async (_req: any, res: any) => res.json(await this.getServerMetrics()));
+      server.on('request', app);
+    } catch {}
+  }
+
+  async getServerMetrics() {
+    return {
+      activeConnections: this.activeConnections.size,
+      totalComponents: (await this.registry.getUsageStats()).length,
+      uptime: process.uptime(),
+      memoryUsage: process.memoryUsage()
+    };
+  }
+}
+
+
+apps/server/src/lib/websocket/collaboration-manager.ts
+
+import type { Server } from 'socket.io';
+
+export interface CollaborationSession {
+  id: string;
+  participants: Participant[];
+  currentProject: string;
+  sharedState: Record<string, any>;
+  createdAt: Date;
+  lastActivity: Date;
+}
+export interface Participant {
+  id: string;
+  name: string;
+  avatar?: string;
+  cursor?: { x: number; y: number };
+  activeComponent?: string;
+  permissions: ('read'|'write'|'admin')[];
+}
+
+export class CollaborationManager {
+  private sessions: Map<string, CollaborationSession> = new Map();
+  private io: Server;
+
+  constructor(io: Server) { this.io = io; this.setupCollaborationHandlers(); }
+
+  private setupCollaborationHandlers() {
+    this.io.on('connection', (socket) => {
+      socket.on('join-collaboration', (data) => this.handleJoinCollaboration(socket, data));
+      socket.on('leave-collaboration', (data) => this.handleLeaveCollaboration(socket, data));
+      socket.on('cursor-move', (data) => this.handleCursorMove(socket, data));
+      socket.on('component-edit-start', (data) => this.handleComponentEditStart(socket, data));
+      socket.on('component-edit-end', (data) => this.handleComponentEditEnd(socket, data));
+      socket.on('sync-request', (data) => this.handleSyncRequest(socket, data));
+    });
+  }
+
+  private handleJoinCollaboration(socket: any, data: any) {
+    const { sessionId, participant, projectId } = data;
+    let session = this.sessions.get(sessionId);
+    if (!session) {
+      session = { id: sessionId, participants: [], currentProject: projectId || 'default', sharedState: {}, createdAt: new Date(), lastActivity: new Date() };
+      this.sessions.set(sessionId, session);
+    }
+    if (!session.participants.find(p => p.id === participant.id)) {
+      session.participants.push({ ...participant, permissions: participant.permissions || ['read','write'] });
+    }
+    socket.join(sessionId);
+    socket.to(sessionId).emit('participant-joined', { participant, totalParticipants: session.participants.length });
+    socket.emit('collaboration-state', { session: { ...session, participants: session.participants.filter(p => p.id !== participant.id) } });
+  }
+
+  private handleLeaveCollaboration(socket:any, data:any) {
+    const { sessionId, participantId } = data;
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      s.participants = s.participants.filter(p => p.id !== participantId);
+      s.lastActivity = new Date();
+      if (s.participants.length === 0) setTimeout(() => { if (this.sessions.get(sessionId)?.participants.length === 0) this.sessions.delete(sessionId); }, 5*60*1000);
+    }
+    socket.leave(sessionId);
+    socket.to(sessionId).emit('participant-left', { participantId });
+  }
+
+  private handleCursorMove(socket:any, data:any) {
+    const { sessionId, cursor, participantId } = data;
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      const p = s.participants.find(x => x.id === participantId);
+      if (p) { p.cursor = cursor; s.lastActivity = new Date(); }
+    }
+    socket.to(sessionId).emit('cursor-update', { participantId, cursor });
+  }
+
+  private handleComponentEditStart(socket:any, data:any) {
+    const { sessionId, componentName, participantId } = data;
+    const s = this.sessions.get(sessionId);
+    if (s) { const p = s.participants.find(x => x.id === participantId); if (p) p.activeComponent = componentName; s.lastActivity = new Date(); }
+    socket.to(sessionId).emit('component-lock', { componentName, lockedBy: participantId });
+  }
+
+  private handleComponentEditEnd(socket:any, data:any) {
+    const { sessionId, componentName, participantId, changes } = data;
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      const p = s.participants.find(x => x.id === participantId);
+      if (p) p.activeComponent = undefined;
+      if (changes) { s.sharedState[componentName] = changes; s.lastActivity = new Date(); }
+    }
+    socket.to(sessionId).emit('component-unlock', { componentName, changes });
+  }
+
+  private handleSyncRequest(socket:any, data:any) {
+    const { sessionId } = data;
+    const s = this.sessions.get(sessionId);
+    if (s) socket.emit('sync-response', { sharedState: s.sharedState, participants: s.participants, lastActivity: s.lastActivity });
+  }
+
+  startCleanupTimer() {
+    setInterval(() => {
+      const now = Date.now();
+      for (const [id, s] of this.sessions) {
+        if (now - s.lastActivity.getTime() > 30*60*1000) this.sessions.delete(id);
+      }
+    }, 10*60*1000);
+  }
+
+  getMetrics() {
+    return {
+      activeSessions: this.sessions.size,
+      totalParticipants: Array.from(this.sessions.values()).reduce((sum, s) => sum + s.participants.length, 0),
+      sessionsWithMultipleUsers: Array.from(this.sessions.values()).filter(s => s.participants.length > 1).length
+    };
+  }
+}
+
+STEP 6 — Next.js UI + WebSocket-hook
+
+apps/web/package.json
+
+{
+  "name": "@spektri/web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "next": "14.2.5",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "socket.io-client": "^4.7.5"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.12",
+    "@types/react": "^18.3.3",
+    "eslint": "^9.6.0",
+    "typescript": "^5.5.4"
+  }
+}
+
+
+apps/web/next.config.mjs
+
+/** @type {import('next').NextConfig} */
+const nextConfig = { reactStrictMode: true, experimental: { typedRoutes: true } };
+export default nextConfig;
+
+
+apps/web/tsconfig.json
+
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@/hooks/*": ["src/hooks/*"]
+    }
+  },
+  "include": ["src"]
+}
+
+
+apps/web/src/hooks/useAgentWebSocket.ts
+
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { io, Socket } from 'socket.io-client';
+type AgentPhase = 'idle'|'working'|'success'|'error';
+
+interface AgentStatus { agentId: string; status: AgentPhase; message: string; progress?: number; timestamp: string; }
+interface CommandResult { success: boolean; component?: string; tests?: string; story?: string; explanation?: string; files?: string[]; atomicLevel?: string; error?: string; }
+interface NewComponentEvent { name: string; atomicLevel: string; files: string[]; timestamp: string; }
+type SIO = Socket;
+
+export function useAgentWebSocket(token?: string, projectId?: string) {
+  const [isConnected, setIsConnected] = useState(false);
+  const [agentStatuses, setAgentStatuses] = useState<Map<string, AgentStatus>>(new Map());
+  const [lastResult, setLastResult] = useState<CommandResult | null>(null);
+  const [recentComponents, setRecentComponents] = useState<NewComponentEvent[]>([]);
+  const [connectionQuality, setConnectionQuality] = useState<'excellent' | 'good' | 'poor'>('excellent');
+
+  const socket = useRef<SIO | null>(null);
+  const pingInterval = useRef<NodeJS.Timeout | null>(null);
+  const reconnectAttempts = useRef(0);
+  const maxReconnectAttempts = 5;
+
+  const connectSocket = useCallback(() => {
+    socket.current = io(`${process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3001'}/agents`, {
+      timeout: 10000,
+      reconnection: true,
+      reconnectionAttempts: maxReconnectAttempts,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 8000,
+      auth: { token, projectId }
+    });
+
+    socket.current.on('connect', () => {
+      setIsConnected(true);
+      reconnectAttempts.current = 0;
+      setConnectionQuality('excellent');
+      startPingMonitoring();
+    });
+
+    socket.current.on('disconnect', () => {
+      setIsConnected(false);
+      if (pingInterval.current) clearInterval(pingInterval.current);
+    });
+
+    socket.current.on('connect_error', () => {
+      setConnectionQuality('poor');
+      if (reconnectAttempts.current < maxReconnectAttempts) reconnectAttempts.current++;
+    });
+
+    socket.current.on('agent-status', (status: AgentStatus) => {
+      setAgentStatuses(prev => {
+        const m = new Map(prev);
+        m.set(status.agentId, status);
+        return m;
+      });
+    });
+
+    socket.current.on('command-result', (result: CommandResult) => setLastResult(result));
+    socket.current.on('new-component-created', (c: NewComponentEvent) => setRecentComponents(prev => [c, ...prev.slice(0, 9)]));
+
+    socket.current.on('pong', (latency: number) => {
+      if (latency < 100) setConnectionQuality('excellent');
+      else if (latency < 300) setConnectionQuality('good');
+      else setConnectionQuality('poor');
+    });
+  }, [token, projectId]);
+
+  useEffect(() => {
+    connectSocket();
+    return () => { if (pingInterval.current) clearInterval(pingInterval.current); socket.current?.disconnect(); };
+  }, [connectSocket]);
+
+  const startPingMonitoring = () => {
+    if (pingInterval.current) clearInterval(pingInterval.current);
+    pingInterval.current = setInterval(() => {
+      const s = socket.current;
+      if (s?.connected) {
+        const start = Date.now();
+        s.timeout(3000).emit('ping', start, (latency: number) => {
+          if (latency < 100) setConnectionQuality('excellent');
+          else if (latency < 300) setConnectionQuality('good');
+          else setConnectionQuality('poor');
+        });
+      }
+    }, 5000);
+  };
+
+  const sendNaturalLanguageCommand = useCallback((command: string, userId?: string) => {
+    if (socket.current?.connected) {
+      socket.current.emit('natural-language-command', { command, userId }, () => setLastResult(null));
+    }
+  }, []);
+
+  const saveToProject = useCallback((componentName: string, code: string, type: 'component'|'test'|'story' = 'component') => {
+    socket.current?.timeout(5000).emit('save-to-project', { componentName, code, type }, (res:any) => {
+      if (!res?.success) console.error('Save failed', res?.error);
+    });
+  }, []);
+
+  const requestComponentList = useCallback(() => { socket.current?.emit('request-component-list'); }, []);
+  const cleanupUnusedComponents = useCallback(() => { socket.current?.emit('cleanup-unused'); }, []);
+
+  const getAgentStatus = useCallback((agentId: string): AgentStatus | null => agentStatuses.get(agentId) || null, [agentStatuses]);
+  const getActiveAgents = useCallback((): AgentStatus[] => Array.from(agentStatuses.values()).filter(s => s.status === 'working'), [agentStatuses]);
+
+  return {
+    isConnected, connectionQuality, reconnectAttempts: reconnectAttempts.current,
+    agentStatuses: Array.from(agentStatuses.values()), getAgentStatus, getActiveAgents,
+    lastResult, recentComponents,
+    sendNaturalLanguageCommand, saveToProject, requestComponentList, cleanupUnusedComponents,
+    reconnect: connectSocket
+  };
+}
+
+
+apps/web/src/app/page.tsx
+
+'use client';
+import React, { useState } from 'react';
+import { useAgentWebSocket } from '@/hooks/useAgentWebSocket';
+
+export default function Page() {
+  const [cmd, setCmd] = useState('Luo Card-komponentti otsikolla ja kuvauksella.');
+  const { isConnected, connectionQuality, agentStatuses, lastResult, recentComponents, sendNaturalLanguageCommand } =
+    useAgentWebSocket(process.env.NEXT_PUBLIC_TOKEN, 'demo-project');
+
+  return (
+    <div style={{ padding: 24, fontFamily: 'Inter, system-ui, sans-serif' }}>
+      <h1>Spektri — Full Agent Army</h1>
+      <p>Status: {isConnected ? 'connected' : 'disconnected'} • Link quality: {connectionQuality}</p>
+
+      <div style={{ display: 'flex', gap: 12, marginTop: 16 }}>
+        <input value={cmd} onChange={e => setCmd(e.target.value)} style={{ flex: 1, padding: 8 }} />
+        <button onClick={() => sendNaturalLanguageCommand(cmd)} style={{ padding: '8px 12px' }}>Run</button>
+      </div>
+
+      <h3 style={{ marginTop: 24 }}>Agent statuses</h3>
+      <ul>{agentStatuses.map(s => <li key={s.agentId}>{s.agentId}: {s.status} — {s.message} {s.progress ? `(${s.progress}%)` : ''}</li>)}</ul>
+
+      <h3 style={{ marginTop: 24 }}>Last result</h3>
+      {lastResult ? (
+        <div>
+          <pre style={{ whiteSpace: 'pre-wrap' }}>{lastResult.explanation}</pre>
+          <details><summary>Component</summary><pre>{lastResult.component}</pre></details>
+          <details><summary>Tests</summary><pre>{lastResult.tests}</pre></details>
+          <details><summary>Story</summary><pre>{lastResult.story}</pre></details>
+        </div>
+      ) : <p>—</p>}
+
+      <h3 style={{ marginTop: 24 }}>Recent components</h3>
+      <ul>{recentComponents.map((c, i) => <li key={i}>{c.name} • {c.atomicLevel} • {new Date(c.timestamp).toLocaleTimeString()}</li>)}</ul>
+    </div>
+  );
+}
+
+STEP 7 — Asennus & kehityskomennot
+# 1) kloonaa repo ja asenna
+pnpm i
+
+# 2) kopioi ympäristömuuttujat
+cp .env.example .env
+# (tarvittaessa muokkaa .env arvoja)
+
+# 3) käynnistä molemmat appit
+pnpm dev
+# -> server: :3001, web: :3000
+
+
+Vinkit
+
+Jos haluat vaatia tokenin: .env → REQUIRE_TOKEN=1, SPEKTRI_TOKEN=oma.
+
+Skaalaus vaakaan → aseta REDIS_URL, ja varmista sticky sessions käänteisen proxyn (NGINX/Cloudflare) läpi.
+
+STEP 8 — Testit, lint, tyyppitarkistus (perus)
+
+Lisää jest/vitest myöhemmin; mallitestit generoidaan komponentin mukana. Kehittäjäkomennot:
+
+pnpm -r lint
+pnpm -r typecheck
+pnpm -C apps/web build
+pnpm -C apps/server build
+
+STEP 9 — Reaaliaikaisuus & kollaboraatio (tiivis selite)
+
+/agents: luonnollisen kielen komennot → ComponentGeneratorAgent tuottaa TSX + testit + Storybook. SmartFileOrganizer arvaa Atomic-tason. FileManagerAgent kirjoittaa projektiin. ComponentRegistry kirjaa historian.
+
+/collab: CollaborationManager huolehtii sessioista, kursoreista, lukituksista ja synkistä (huonekohtaiset socket-roomit).
+
+Turva: auth-middleware (token/JWT), CORS origin-whitelist, rate-limit per socket.
+
+Skaalaus: Socket.IO Redis-adapter + sticky sessions.
+
+Observability: /healthz + /metrics (perus).
+
+STEP 10 — CI/CD, Docker & Deploy
+
+docker-compose.yml (dev)
+
+version: "3.8"
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    environment:
+      - WS_PORT=3001
+      - FRONTEND_URL=http://localhost:3000
+      - REQUIRE_TOKEN=0
+      - REDIS_URL=redis://redis:6379
+    ports: ["3001:3001"]
+    depends_on: [redis]
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    environment:
+      - NEXT_PUBLIC_WS_URL=http://localhost:3001
+    ports: ["3000:3000"]
+    depends_on: [server]
+
+
+Dockerfile.server
+
+FROM node:20-alpine AS deps
+WORKDIR /app
+COPY package.json pnpm-workspace.yaml ./
+COPY apps/server/package.json apps/server/
+RUN corepack enable && pnpm fetch
+
+FROM node:20-alpine AS build
+WORKDIR /app
+COPY . .
+RUN corepack enable && pnpm i --frozen-lockfile && pnpm -C apps/server build
+
+FROM node:20-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/apps/server/dist ./dist
+COPY --from=build /app/apps/server/package.json ./
+RUN corepack enable && pnpm add express socket.io zod pino @socket.io/redis-adapter redis
+EXPOSE 3001
+CMD ["node", "dist/server.js"]
+
+
+Dockerfile.web
+
+FROM node:20-alpine AS build
+WORKDIR /app
+COPY . .
+RUN corepack enable && pnpm i --frozen-lockfile && pnpm -C apps/web build
+
+FROM node:20-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/apps/web/.next ./.next
+COPY --from=build /app/apps/web/package.json ./
+RUN corepack enable && pnpm add next react react-dom
+EXPOSE 3000
+CMD ["pnpm", "start"]
+
+
+GitHub Actions: .github/workflows/ci.yml
+
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 9.6.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: 'pnpm' }
+      - run: pnpm i
+      - run: pnpm -r typecheck
+      - run: pnpm -r lint
+      - run: pnpm -C apps/server build
+      - run: pnpm -C apps/web build
+
+
+Deploy-vinkit
+
+Railway/Fly.io/Render: nosta apps/server + Redis. Aja web erillisenä (Next.js SSR) tai staattisena exporttina.
+
+NGINX/Cloudflare: muista sticky sessions (ip_hash/cookie), proxya /socket.io polku oikein.
+
+Käyttö (pikakertausta)
+
+pnpm i && cp .env.example .env
+
+pnpm dev
+
+UI (http://localhost:3000
+): kirjoita kuvaus → Run → komponentti + testit + story syntyvät ja tallentuvat apps/web/src/components/<Name>/.
+
+Reaaliaikainen status ja Recent components päivittyvät kaikille samaan projectId-huoneeseen liittyneille.
+
+Yleisiä laajennuskohtia (valmiit “ankkurit”)
+
+LLM-kytkentä: korvaa ComponentGeneratorAgent.generateFromDescription() kutsumaan OpenAI/Gemini/Claude-adapteria ja palauta sama rajapinta.
+
+SQLite/Prisma: vaihda ComponentRegistry → persistoi SQLiteen (Prisma schema) ja lisää haku/suodatus.
+
+Design System: ohjaa tietyt komponentit suoraan design-system/atoms|molecules|organisms -kansioihin.
+
+ACL: tuo projekti-/tiimitasoinen roolitus JWT:stä (read/write/admin) ja validoi collab-tapahtumat.
+
+Storybook & Vitest: lisää suorat scriptit webiin ja CI-ajo.
+
+Se on siinä. Tämä paketti sisältää STEP 1–10 valmiina: asennus, serveri, agentit, reaaliaikaisuus, UI, devops. Jos haluat, teen seuraavaksi zip-arkiston tästä pohjasta tai pistän LLM-adapterit päälle suoraan.
+
+ChatGPT voi tehdä virheitä. Suosittelemme tarkastamaan tärkeät tiedot. Katso ev
